@@ -15,6 +15,7 @@ from blade_shape_runtime import atomic_json, digest, file_identity, output_lock
 from blade_shape_signature import solver_identity
 from blade_shape_convergence import ConvergencePolicy, ReviewPolicy, assess_out, convergence_ccl, review_evidence
 from blade_shape_interrupt import run_logged
+import blade_shape_tip_clearance as tipband
 
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -91,11 +92,13 @@ def write_cfx_pre_inputs(
     p_out_pa: float,
     template_cfx: str | Path,
     ansys_version: str | None = None,
+    def_name: str = "Impeller.def",
 ) -> dict[str, Path]:
+    """``def_name``: the tip correction lets CFX-Pre write a base definition it then rebinds."""
     work = Path(working_dir)
     work.mkdir(parents=True, exist_ok=True)
     gtm_file = work / "Impeller_Mesh.gtm"
-    def_file = work / "Impeller.def"
+    def_file = work / def_name
     pre_script = work / "Update_Mesh.pre"
     ccl_file = work / "update_bc.ccl"
 
@@ -139,20 +142,40 @@ write def file
     }
 
 
+def pipeline_options(config: dict) -> dict:
+    """Keyword arguments of run_cfx_pipeline / recover_cfx_result for this config.
+
+    Every caller that runs or verifies a case uses this, so a recovery checks a
+    receipt against exactly the inputs the run recorded (tip correction included).
+    """
+    runtime, paths = config['runtime'], config['paths']
+    return dict(p_out_pa=float(runtime['p_out_pa']), cfx_bin_dir=paths['cfx_bin_dir'],
+                template_cfx=paths['template_cfx'], template_cse=paths['template_cse'],
+                cores=int(runtime['cfx_cores']), n_blades=int(runtime['n_blades']),
+                convergence=ConvergencePolicy.from_config(config), review=ReviewPolicy.from_config(config),
+                tip_clearance=tipband.correction_for(config))
+
+
 def run_cfx_pipeline(
     working_dir: str | Path, run_id: str, *, p_out_pa: float,
     cfx_bin_dir: str | Path, template_cfx: str | Path, template_cse: str | Path,
     cores: int = 8, n_blades: int = 10,
     convergence: ConvergencePolicy | None = None,
     review: ReviewPolicy | None = None,
+    tip_clearance: tipband.TipCorrection | None = None,
 ) -> CfxResult:
-    """``review`` None keeps the strict criterion: nothing is offered for review."""
+    """``review`` None keeps the strict criterion: nothing is offered for review.
+
+    ``tip_clearance`` (None: the template as it is) rebinds the CFX-Pre
+    definition to the Shroud_TipBand split with the tip slip correction.
+    """
     with output_lock(working_dir):
         return _run_cfx_pipeline(working_dir, run_id, p_out_pa=p_out_pa,
                                  cfx_bin_dir=cfx_bin_dir, template_cfx=template_cfx,
                                  template_cse=template_cse, cores=cores, n_blades=n_blades,
                                  convergence=convergence or ConvergencePolicy(),
-                                 review=review or ReviewPolicy(max_equations_above_target=0))
+                                 review=review or ReviewPolicy(max_equations_above_target=0),
+                                 tip_clearance=tip_clearance)
 
 
 def _review_message(solve: dict) -> str:
@@ -204,7 +227,7 @@ def _run_cfx_pipeline(
     working_dir: str | Path, run_id: str, *, p_out_pa: float,
     cfx_bin_dir: str | Path, template_cfx: str | Path, template_cse: str | Path,
     cores: int, n_blades: int, convergence: ConvergencePolicy, review: ReviewPolicy,
-    recover_only: bool = False,
+    recover_only: bool = False, tip_clearance: tipband.TipCorrection | None = None,
 ) -> CfxResult | None:
     """Accept only results linked to a recorded, successful Solve and matching inputs.
 
@@ -224,6 +247,9 @@ def _run_cfx_pipeline(
               'template_cfx': file_identity(template_cfx), 'template_cse': file_identity(template_cse),
               'p_out_pa': p_out_pa, 'n_blades': n_blades, 'convergence': convergence.to_dict(),
               'solver': solver_identity(cfx_bin_dir)}
+    # Signed only when on, so receipts of uncorrected cases keep their identity.
+    if tip_clearance is not None:
+        inputs['tip_clearance'] = tip_clearance.receipt_inputs()
     # Core count and install location do not change the answer; they are recorded, not signed.
     environment = {'cores': cores, 'cfx_bin_dir': str(cfx_bin_dir)}
     if inputs['template_cfx'] is None or inputs['template_cse'] is None:
@@ -235,8 +261,10 @@ def _run_cfx_pipeline(
         # release; the same path still means the same solver.
         recorded['solver'] = inputs['solver']
     # Compare the signed keys only: those receipts also stored cores and cfx_bin_dir.
+    # The tip correction is compared both ways: a corrected result is not a plain one.
     if state is not None and (state.get('version') != 2
-                              or {key: recorded.get(key) for key in inputs} != inputs):
+                              or {key: recorded.get(key) for key in inputs} != inputs
+                              or recorded.get('tip_clearance') != inputs.get('tip_clearance')):
         return CfxResult(False, {}, 'CFX input identity changed; existing results were not reused.', 'environment')
     if state is None:
         if output.exists() or list(work.glob('*.res')) or definition.exists():
@@ -326,11 +354,23 @@ def _run_cfx_pipeline(
             shutil.copyfile(template_cfx, template_copy)
             if file_identity(template_copy) != inputs['template_cfx']:
                 return CfxResult(False, {}, 'CFX template changed while copying the Pre input.', 'environment')
-            paths = write_cfx_pre_inputs(work, p_out_pa=p_out_pa, template_cfx=template_copy)
+            # With the tip correction CFX-Pre writes a base definition; the
+            # solver definition is then rebuilt from it on the split mesh.
+            paths = write_cfx_pre_inputs(work, p_out_pa=p_out_pa, template_cfx=template_copy,
+                                         def_name='Impeller_base.def' if tip_clearance else 'Impeller.def')
             ret = invoke('pre', [str(executables['pre']), '-batch', str(paths['pre_script'])])
-            if ret != 0 or not definition.is_file():
+            if ret != 0 or not paths['def_file'].is_file():
                 stages['pre']['status'] = 'failed'; atomic_json(receipt, state)
                 return CfxResult(False, {}, f'CFX-Pre failed, exit={ret}', 'pre')
+            if tip_clearance is not None:
+                try:
+                    stages['pre']['tip_clearance'] = tipband.prepare_tip_definition(
+                        work, base_def=paths['def_file'], mesh=mesh, final_def=definition, cfx_bin_dir=cfx_bin_dir,
+                        correction=tip_clearance, run=lambda command, cwd, log: _run_logged(command, cwd, log))
+                except (tipband.TipCorrectionError, OSError, ValueError) as exc:
+                    stages['pre'].update(status='failed', message=f'Tip clearance correction: {exc}')
+                    atomic_json(receipt, state)
+                    return CfxResult(False, {}, f'Tip clearance correction failed: {exc}', 'pre')
             stages['pre'].update(status='complete', definition_identity=file_identity(definition),
                                  ccl_identity=file_identity(work/'update_bc.ccl'),
                                  template_copy=template_copy.name, loaded_template_identity=inputs['template_cfx'])
@@ -599,7 +639,36 @@ def _check_cfx_pre_inputs(config_path: str | Path, working_dir: str | Path,
         consistent = True
     else:
         consistent = _check_definition(config, work, definition)
-    return 1 if missing or stale or not consistent else 0
+    tip_ok = _report_tip_clearance(config)
+    return 1 if missing or stale or not consistent or not tip_ok else 0
+
+
+def _report_tip_clearance(config: dict) -> bool:
+    """Print the tip layer count and slip-correction prerequisites; False when the run would fail."""
+    settings = tipband.TipClearanceSettings.from_config(config)
+    ok = True
+    try:
+        layers = tipband.tip_layers_from_file(config["paths"]["turbogrid_template"])
+        template = f"{layers['effective_layers']} ({layers['distribution']})"
+    except (OSError, ValueError) as exc:
+        template, ok = f"unreadable: {exc}", settings.shroud_tip_layers is None
+    used = "template" if settings.shroud_tip_layers is None else f"override {settings.shroud_tip_layers}"
+    print(f"TurboGrid shroud tip layers: template {template}; used: {used}")
+    if not settings.slip_correction:
+        print("Tip clearance slip correction: off")
+        return ok
+    python, source = tipband.find_split_python(config["paths"].get("tip_split_python", ""),
+                                               config["paths"].get("cfx_bin_dir", ""))
+    print(f"Tip clearance slip correction: on (sigma_v={settings.sigma_v:g}, sigma_t={settings.sigma_t:g}, "
+          f"casing temperature: {settings.shroud_wall_temperature})")
+    print(f"  Shroud_TipBand split Python: {python or 'NOT FOUND'} ({source})")
+    profile = tipband.correction_for(config).profile_csv
+    if settings.shroud_wall_temperature == "profile":
+        print(f"  Casing temperature profile: {profile or 'from the CFX template'}")
+    problems = tipband.check_prerequisites(config)
+    for problem in problems:
+        print(f"  - {problem}")
+    return ok and not problems
 
 
 def main() -> None:

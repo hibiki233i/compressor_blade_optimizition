@@ -140,6 +140,7 @@ def validate_config(config: dict[str, Any]) -> list[Issue]:
         refinement_module().diagnostic_min_coverage(config)
     except (ValueError, TypeError, AttributeError) as exc:
         issues.append(Issue("error", f"诊断门设置无效：{exc}"))
+    issues += tip_clearance_issues(config)
 
     variables = config.get("variables")
     if not isinstance(variables, list) or not variables:
@@ -224,6 +225,44 @@ def config_errors(issues: list[Issue]) -> list[Issue]:
     return [item for item in issues if item.level == "error"]
 
 
+def tip_layer_status(config: dict[str, Any]) -> dict[str, Any]:
+    """The TurboGrid template's shroud tip layer setup, or ``error`` when it cannot be read here."""
+    import blade_shape_tip_clearance as tip  # noqa: PLC0415
+
+    paths = config.get("paths")
+    template = str((paths if isinstance(paths, dict) else {}).get("turbogrid_template") or "")
+    if not template:
+        return {"error": "未配置 TurboGrid 模板"}
+    try:
+        return tip.tip_layers_from_file(template)
+    except (OSError, ValueError) as exc:
+        return {"error": f"无法读取 {Path(template).name}：{exc}"}
+
+
+def tip_clearance_issues(config: dict[str, Any]) -> list[Issue]:
+    """Invalid ``tip_clearance`` values are errors; missing helpers on this machine are warnings."""
+    import blade_shape_tip_clearance as tip  # noqa: PLC0415
+
+    try:
+        settings = tip.TipClearanceSettings.from_config(config)
+    except (ValueError, TypeError) as exc:
+        return [Issue("error", f"叶顶间隙设置无效：{exc}")]
+    issues: list[Issue] = []
+    if settings.shroud_tip_layers is not None:
+        status = tip_layer_status(config)
+        if "error" in status:
+            issues.append(Issue("warning", f"叶顶间隙层数：{status['error']}，覆写能否生效需在工程机上确认。"))
+        else:
+            try:
+                tip.validate_tip_layers(status, settings.shroud_tip_layers)
+            except ValueError as exc:
+                issues.append(Issue("error", f"叶顶间隙层数无法写入 TurboGrid 模板：{exc}"))
+    if settings.slip_correction:
+        # path problems are warnings: the GUI is often opened off the CFD host
+        issues += [Issue("warning", f"叶顶间隙修正：{problem}") for problem in tip.check_prerequisites(config)]
+    return issues
+
+
 def save_config(path: str | Path, config: dict[str, Any], *, keep_backup: bool = True) -> Path:
     """Atomically write ``config`` to ``path``, keeping one ``.bak`` copy."""
     config_path = Path(path)
@@ -264,7 +303,18 @@ def external_tools(config: dict[str, Any]) -> list[tuple[str, str, bool]]:
         ("TurboGrid", paths.get("turbogrid_exe", "")),
         ("CFX bin", paths.get("cfx_bin_dir", "")),
     ]
-    return [(label, str(value), bool(value) and Path(str(value)).exists()) for label, value in pairs]
+    tools = [(label, str(value), bool(value) and Path(str(value)).exists()) for label, value in pairs]
+    try:
+        import blade_shape_tip_clearance as tip  # noqa: PLC0415
+
+        if tip.TipClearanceSettings.from_config(config).slip_correction:
+            python, source = tip.find_split_python(str(paths.get("tip_split_python") or ""),
+                                                   str(paths.get("cfx_bin_dir") or ""))
+            tools.append((f"叶顶分离 Python（h5py，{source}）", python or str(paths.get("tip_split_python") or ""),
+                          bool(python)))
+    except (ValueError, TypeError):
+        pass  # reported by validate_config
+    return tools
 
 
 # --------------------------------------------------------------------------
@@ -718,6 +768,28 @@ class Project:
         for item in candidates:
             seen[str(item.resolve())] = item
         return sorted(seen.values())
+
+
+def case_tip_summary(case_dir: str | Path) -> str:
+    """One line on the tip-clearance definition recorded for a case (read-only)."""
+    receipt = Path(case_dir) / "cfx_state.json"
+    try:
+        pre = json.loads(receipt.read_text(encoding="utf-8")).get("stages", {}).get("pre", {})
+    except (OSError, ValueError, AttributeError):
+        return "—"
+    tip = pre.get("tip_clearance")
+    if not isinstance(tip, dict):
+        return "未修正（按 CFX 模板原样）" if pre.get("status") == "complete" else "—"
+    try:
+        layers, gap, faces = tip["layers"], tip["h_tip_mm"], tip["faces"]
+        span = f"{layers['min']}" if layers["min"] == layers["max"] else f"{layers['min']}–{layers['max']}"
+        binding = tip.get("binding", {})
+        h_tip = binding.get("h_tip") or "{:.4g} [mm]".format(gap["mean"])
+        return (f"已修正：间隙 {span} 层，hTip = {h_tip}"
+                f"（实测 {gap['min']:.4g}–{gap['max']:.4g} mm）；Shroud_TipBand {faces['tipband']} 面 = "
+                f"叶顶 {faces['blade_tip']} 面；σv {binding.get('sigma_v', '?')}，σT {binding.get('sigma_t', '?')}")
+    except (KeyError, TypeError, ValueError):
+        return "已修正（记录不完整，见 tipband_report.json）"
 
 
 def _clean(value: Any) -> str:

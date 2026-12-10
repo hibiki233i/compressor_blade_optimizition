@@ -11,7 +11,9 @@
     "turbogrid_template": "",
     "template_cfx": "",
     "template_cse": "",
-    "output_dir": ""
+    "output_dir": "",
+    "shroud_profile_csv": "",
+    "tip_split_python": ""
   },
   "cfx_convergence": {
     "rms_target": 1e-05,
@@ -40,6 +42,13 @@
     "nsga2_generations": 50,
     "seed": 42,
     "max_new_cfd": 10
+  },
+  "tip_clearance": {
+    "slip_correction": false,
+    "shroud_tip_layers": null,
+    "sigma_v": 0.8,
+    "sigma_t": 0.8,
+    "shroud_wall_temperature": "profile"
   },
   "doe": {
     "include_baseline": true,

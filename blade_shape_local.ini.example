@@ -18,6 +18,11 @@ turbogrid_template = D:\blade optizamation\Templates\BaseMeshing.tst
 template_cfx = D:\blade optizamation\Templates\BaseModel.cfx
 template_cse = D:\blade optizamation\Templates\Extract_Results.cse
 output_dir = D:\blade optizamation\blade_al_runs
+# 以下两项只在开启叶顶间隙滑移修正（tip_clearance.slip_correction）时使用，并非原 JSON 中的取值。
+# shroud_profile_csv：机匣壁温 Profile（CFX profile CSV）；删去则沿用 CFX 模板里 FUNCTION 的文件。
+# tip_split_python：带 h5py 的 Python，用于分离 Shroud_TipBand；删去则用 cfx_bin_dir 所属 ANSYS 自带的 CPython。
+shroud_profile_csv = D:\Kn\shroud_Twall_profile.csv
+tip_split_python = D:\ANSYS Inc\v251\commonfiles\CPython\3_10\winx64\Release\python\python.exe
 
 [ansys]
 # 对应环境变量 AWP_ROOT<version>，例如 251 → AWP_ROOT251 = D:\ANSYS Inc\v251。

@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..field_help import HELP, help_document_html, live_hint, tooltip_html
-from ..project import Issue, config_errors, describe_local_paths, save_config, validate_config
+from ..project import Issue, config_errors, describe_local_paths, save_config, tip_layer_status, validate_config
 from ..widgets import (
     Badge,
     Card,
@@ -46,6 +46,9 @@ from ..widgets import (
 )
 from .base import Page
 from blade_shape_convergence import RESTART_ITERATIONS_RANGE, REVIEW_RMS_MAX, RMS_TARGET_MAX  # noqa: E402 - path set by ..project
+from blade_shape_tip_clearance import (  # noqa: E402
+    SHROUD_TEMPERATURE_SOURCES, TIP_LAYERS_RANGE, TipClearanceSettings,
+)
 
 
 # --------------------------------------------------------------------------
@@ -87,7 +90,7 @@ def set_path(data: dict[str, Any], key: str, value: Any) -> None:
 class Field:
     key: str
     label: str
-    kind: str  # text | int | float | bool | choice | path
+    kind: str  # text | int | float | bool | choice | path | optional_int (null = template value)
     hint: str = ""
     minimum: float = -1e9
     maximum: float = 1e9
@@ -157,6 +160,20 @@ DOE_FIELDS = [
           decimals=3, step=0.5, none_text="不限"),
 ]
 
+TIP_FIELDS = [
+    Field("tip_clearance.slip_correction", "套用叶顶间隙滑移修正", "bool"),
+    Field("tip_clearance.shroud_tip_layers", "叶顶间隙层数 (TurboGrid)", "optional_int",
+          minimum=TIP_LAYERS_RANGE[0], maximum=TIP_LAYERS_RANGE[1]),
+    Field("tip_clearance.sigma_v", "动量调节系数 σv", "float", minimum=0.01, maximum=1.0, decimals=3, step=0.05),
+    Field("tip_clearance.sigma_t", "热调节系数 σT", "float", minimum=0.01, maximum=1.0, decimals=3, step=0.05),
+    Field("tip_clearance.shroud_wall_temperature", "机匣带壁温来源", "choice", choices=SHROUD_TEMPERATURE_SOURCES),
+    Field("paths.shroud_profile_csv", "机匣壁温 Profile CSV", "path", "留空沿用 CFX 模板里的文件", mode="file"),
+    Field("paths.tip_split_python", "分离用 Python (h5py)", "path", "留空自动探测 ANSYS 自带 CPython", mode="file"),
+]
+#: rows shown only while the slip correction is ticked
+SLIP_KEYS = ("tip_clearance.sigma_v", "tip_clearance.sigma_t", "tip_clearance.shroud_wall_temperature",
+             "paths.shroud_profile_csv", "paths.tip_split_python")
+
 SURROGATE_FIELDS = [
     Field("surrogate.model", "代理模型", "choice", choices=("gp", "rbf_ridge_ensemble")),
     Field("surrogate.fallback_model", "回退模型", "choice", choices=("rbf_ridge_ensemble", "gp", "none")),
@@ -209,6 +226,8 @@ SECTIONS: list[Section] = [
     Section("路径配置", "本机路径：JSON 中留空的项读写配置旁的 blade_shape_local.ini（不入库）；"
             "在本机不存在时仅告警，不阻止保存。", PATH_FIELDS),
     Section("运行参数", "CFD 工况与运行预算。实际边界条件来自 CFX 模板；转速、流量、进气角只是声明值。", RUNTIME_FIELDS),
+    Section("叶顶间隙", "TurboGrid 叶顶间隙层数，以及叶顶/机匣带的滑移与温度跳跃修正；未勾选修正时按模板原样计算。",
+            TIP_FIELDS),
     Section("DOE", "初始样本的生成方式；样本数在「运行参数」中设置。", DOE_FIELDS),
     Section("代理模型", "筛选候选的代理模型与 EHVI 采样设置。", SURROGATE_FIELDS),
     Section("Pareto 容差", "工程容差只影响 pareto_front.csv，严格前沿始终另存。", PARETO_FIELDS),
@@ -249,6 +268,66 @@ class PathRow(QWidget):
 
     def set_text(self, value: str) -> None:
         self.edit.setText(value or "")
+
+
+class TemplateOrValue(QWidget):
+    """A count that is either the template's own (config ``null``) or set by hand."""
+
+    changed = Signal()
+    TEMPLATE, MANUAL = 0, 1
+
+    def __init__(self, minimum: int, maximum: int, parent: QWidget | None = None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.mode = QComboBox()
+        self.mode.addItems(["使用模板值", "手动设置"])
+        layout.addWidget(self.mode, 1)
+        self.spin = QSpinBox()
+        self.spin.setRange(int(minimum), int(maximum))
+        self.spin.setButtonSymbols(QSpinBox.UpDownArrows)
+        self.spin.setSuffix(" 层")
+        layout.addWidget(self.spin)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.spin.valueChanged.connect(self.changed)
+        self._template: int | None = None
+        self._mode_changed(self.mode.currentIndex())
+
+    def _mode_changed(self, index: int) -> None:
+        manual = index == self.MANUAL
+        self.spin.setEnabled(manual)
+        if not manual and self._template is not None:
+            self.spin.blockSignals(True)
+            self.spin.setValue(self._template)
+            self.spin.blockSignals(False)
+        self.changed.emit()
+
+    def set_template(self, layers: int | None, text: str) -> None:
+        """Show what the template holds; the spin box follows it while the template is used."""
+        self._template = layers
+        self.mode.setItemText(self.TEMPLATE, text)
+        if self.mode.currentIndex() == self.TEMPLATE and layers is not None:
+            self.spin.blockSignals(True)
+            self.spin.setValue(layers)
+            self.spin.blockSignals(False)
+
+    def value(self) -> int | None:
+        return int(self.spin.value()) if self.mode.currentIndex() == self.MANUAL else None
+
+    def set_value(self, value: int | None) -> None:
+        self.mode.blockSignals(True)
+        self.mode.setCurrentIndex(self.TEMPLATE if value is None else self.MANUAL)
+        self.mode.blockSignals(False)
+        if value is not None:
+            self.spin.blockSignals(True)
+            self.spin.setValue(int(value))
+            self.spin.blockSignals(False)
+        self.spin.setEnabled(value is not None)
+        if value is None and self._template is not None:
+            self.spin.blockSignals(True)
+            self.spin.setValue(self._template)
+            self.spin.blockSignals(False)
 
 
 class VariableTable(QTableWidget):
@@ -434,10 +513,50 @@ class ConfigPage(Page):
                 widget = self._make_widget(spec)
                 form.addWidget(self._form_row(spec, widget))
             card.body.addLayout(form)
+            if section.fields is TIP_FIELDS:
+                # what the correction does to each case, shown only while it is ticked
+                self.tip_note = QLabel()
+                self.tip_note.setObjectName("CardHint")
+                self.tip_note.setWordWrap(True)
+                self.tip_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                card.body.addWidget(self.tip_note)
             body.addWidget(card)
 
         body.addWidget(self._build_variables_card())
         body.addStretch(1)
+        self._bindings["tip_clearance.slip_correction"][1].toggled.connect(self._update_tip_rows)
+        self._bindings["tip_clearance.shroud_wall_temperature"][1].currentTextChanged.connect(self._update_tip_rows)
+        self._bindings["paths.turbogrid_template"][1].edit.textChanged.connect(self._update_tip_template)
+
+    # ------------------------------------------------------- tip clearance
+    def _update_tip_template(self, *_: Any) -> None:
+        """Show the layer count the TurboGrid template in the form holds."""
+        template = self._bindings["paths.turbogrid_template"][1].text().strip()
+        status = tip_layer_status({"paths": {"turbogrid_template": template}})
+        widget = self._bindings["tip_clearance.shroud_tip_layers"][1]
+        if "error" in status:
+            widget.set_template(None, "使用模板值（模板不可读）")
+            self._tip_template_text = status["error"]
+        else:
+            count = status["effective_layers"]
+            written = "" if status["layers"] is not None else "，模板未写明，TurboGrid 默认"
+            widget.set_template(count, f"使用模板值（{count} 层）")
+            self._tip_template_text = (f"模板 {Path(template).name}：{count} 层{written}"
+                                       f"（{status['distribution']}）")
+        self._update_tip_rows()
+
+    def _update_tip_rows(self, *_: Any) -> None:
+        on = self._bindings["tip_clearance.slip_correction"][1].isChecked()
+        profile = self._bindings["tip_clearance.shroud_wall_temperature"][1].currentText() == "profile"
+        for key in SLIP_KEYS:
+            self._rows[key].setVisible(on and (key != "paths.shroud_profile_csv" or profile))
+        lines = [getattr(self, "_tip_template_text", "")]
+        if on:
+            lines.append("开启后每个算例：CFX-Pre → 按叶顶六面体柱拆出 Shroud_TipBand（与叶顶面 1:1）→ "
+                         "bladetip / shroudtip 施加滑移与温度跳跃，R1 Shroud 其余机匣保持无滑移反转壁 → "
+                         "hTip 取该网格实测平均间隙 → 写出并回读核对 .def。记录见算例目录 tipband_report.json。")
+        self.tip_note.setText("\n".join(line for line in lines if line))
+        self.tip_note.setVisible(bool(self.tip_note.text()))
 
     def _build_variables_card(self) -> Card:
         card = Card("设计变量边界", "取消勾选后该变量固定为给定值，不再参与搜索")
@@ -513,10 +632,14 @@ class ConfigPage(Page):
             widget.setPlaceholderText("以英文逗号分隔")
         elif spec.kind == "path":
             widget = PathRow(spec.mode)
+        elif spec.kind == "optional_int":
+            widget = TemplateOrValue(int(spec.minimum), int(spec.maximum))
         else:
             widget = QLineEdit()
 
-        if isinstance(widget, QCheckBox):
+        if isinstance(widget, TemplateOrValue):
+            widget.changed.connect(self._mark_dirty)
+        elif isinstance(widget, QCheckBox):
             widget.toggled.connect(self._mark_dirty)
         elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
             widget.valueChanged.connect(self._mark_dirty)
@@ -548,6 +671,7 @@ class ConfigPage(Page):
         for section, defaults in (("cfx_convergence", ConvergencePolicy().to_dict()),
                                   ("cfx_review", ReviewPolicy().to_dict()),
                                   ("surrogate", {"train_on_review": False, "review_noise_tol": 2.0}),
+                                  ("tip_clearance", TipClearanceSettings().to_dict()),
                                   ("doe", {"include_baseline": False, "lhs_designs": 1,
                                            "max_shroud_front_raise_deg": None})):
             if isinstance(config.get(section, {}), dict):
@@ -562,6 +686,14 @@ class ConfigPage(Page):
         self._shown = {}
         for key, (spec, widget) in self._bindings.items():
             value = get_path(config, key)
+            if spec.kind == "optional_int":
+                # null means "the template's value"; anything else must be a whole count
+                widget.set_value(int(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
+                                 else None)
+                continue
+            if spec.kind == "path" and value is None:
+                widget.set_text("")  # an optional machine path neither file names
+                continue
             if value is None and spec.none_text:
                 widget.setValue(widget.minimum())
                 continue
@@ -589,6 +721,7 @@ class ConfigPage(Page):
         self.local_note.setText("\n".join(("⚠ " if level == "warning" else "") + message
                                            for level, message in describe_local_paths(config)))
         self.local_note.setVisible(bool(self.local_note.text()))
+        self._update_tip_template()
         self._refresh_hints()
         self.path_label.setText(f"配置文件：{self.ctx.project.config_path or '未选择（保存时另存为）'}")
         self._set_dirty(False)
@@ -624,6 +757,8 @@ class ConfigPage(Page):
                     set_path(config, key, (int if spec.kind == "int" else float)(widget.value()))
             elif spec.kind == "choice":
                 set_path(config, key, widget.currentText())
+            elif spec.kind == "optional_int":
+                set_path(config, key, widget.value())
             elif spec.kind == "path":
                 set_path(config, key, widget.text().strip())
             elif spec.kind == "csv":

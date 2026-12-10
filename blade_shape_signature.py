@@ -4,7 +4,8 @@ The physical signature covers only inputs that change the answer for an
 already chosen design vector: variable names/order (how ``x`` maps to the
 meanline), declared operating point, CFX convergence settings and the content
 of the geometry/mesh/CFX templates and geometry script, and the CFX solver
-release. Search settings, variable bounds, geometry rules, core count and
+release. A manual TurboGrid tip layer count and the tip slip correction
+(``tip_clearance``) join it only when set, so the default leaves it unchanged. Search settings, variable bounds, geometry rules, core count and
 install locations do not change the result for a fixed ``x`` and are left out.
 
 Every training row, pending entry and boundary plan carries the signature it
@@ -27,6 +28,7 @@ from typing import Any, Iterable
 import pandas as pd
 
 from blade_shape_runtime import atomic_json, digest
+import blade_shape_tip_clearance as tip_clearance
 
 ASSET_KEYS = ('cft_batch_template', 'base_cft', 'turbogrid_template', 'template_cfx', 'template_cse',
               'geometry_script_path')
@@ -77,11 +79,18 @@ def solver_identity(cfx_bin_dir: Any) -> dict[str, Any]:
 
 def physical_inputs(config: dict[str, Any]) -> dict[str, Any]:
     paths = config.get('paths', {})
-    return {'variables': [v['name'] for v in config['variables']],
-            'cfx_convergence': config.get('cfx_convergence', {}),
-            'runtime': {k: config['runtime'].get(k) for k in RUNTIME_KEYS},
-            'assets': {k: _sha256(paths.get(k)) for k in ASSET_KEYS},
-            'solver': solver_identity(paths.get('cfx_bin_dir'))}
+    inputs = {'variables': [v['name'] for v in config['variables']],
+              'cfx_convergence': config.get('cfx_convergence', {}),
+              'runtime': {k: config['runtime'].get(k) for k in RUNTIME_KEYS},
+              'assets': {k: _sha256(paths.get(k)) for k in ASSET_KEYS},
+              'solver': solver_identity(paths.get('cfx_bin_dir'))}
+    # Only a manual tip layer count or the slip correction add anything, so
+    # records made with the plain template keep their signature.
+    tip, assets = tip_clearance.signature_inputs(config)
+    if tip:
+        inputs['tip_clearance'] = tip
+    inputs['assets'].update(assets)
+    return inputs
 
 
 def physical_signature(config: dict[str, Any]) -> str:
@@ -94,9 +103,13 @@ GEOMETRY_ASSETS = ('cft_batch_template', 'base_cft', 'turbogrid_template', 'geom
 def geometry_signature(config: dict[str, Any]) -> str:
     """Inputs that shape the mesh of a given ``x``; a geometry receipt is valid only for these."""
     paths = config.get('paths', {})
-    return digest({'variables': [v['name'] for v in config['variables']],
-                   'n_blades': config['runtime'].get('n_blades'),
-                   'assets': {k: _sha256(paths.get(k)) for k in GEOMETRY_ASSETS}})
+    inputs = {'variables': [v['name'] for v in config['variables']],
+              'n_blades': config['runtime'].get('n_blades'),
+              'assets': {k: _sha256(paths.get(k)) for k in GEOMETRY_ASSETS}}
+    layers = tip_clearance.TipClearanceSettings.from_config(config).shroud_tip_layers
+    if layers is not None:  # the override shapes the mesh; the template count is in its hash
+        inputs['shroud_tip_layers'] = layers
+    return digest(inputs)
 
 
 PIN = '_physical_signature'

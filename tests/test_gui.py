@@ -279,6 +279,46 @@ class TestConfigLayer(ProjectFixture):
         self.assertEqual(config_errors(issues), [])
         self.assertTrue(any(i.level == "warning" for i in issues))
 
+    def test_tip_clearance_settings_are_checked(self) -> None:
+        from blade_gui.project import external_tools, tip_clearance_issues
+
+        bad = json.loads(json.dumps(self.config))
+        bad["tip_clearance"] = {"slip_correction": True, "sigma_v": 0.0}
+        self.assertTrue(any("叶顶间隙设置无效" in i.message for i in config_errors(validate_config(bad))))
+        template = self.root / "BaseMeshing.tst"
+        template.write_text("MESH DATA:\n  Number Of Shroud Tip Elements = 10\n"
+                            "  Shroud Tip Distribution Option = Element Count and Size\nEND\n", encoding="utf-8")
+        layers = json.loads(json.dumps(self.config))
+        layers["paths"]["turbogrid_template"] = str(template)
+        layers["tip_clearance"] = {"shroud_tip_layers": 12}
+        self.assertEqual(tip_clearance_issues(layers), [])
+        template.write_text(template.read_text().replace("Element Count and Size", "Match Expansion"))
+        self.assertTrue(config_errors(tip_clearance_issues(layers)))
+        on = json.loads(json.dumps(self.config))
+        on["tip_clearance"] = {"slip_correction": True}
+        on["paths"]["tip_split_python"] = str(self.root / "absent-python.exe")
+        warnings = tip_clearance_issues(on)
+        self.assertTrue(warnings and all(i.level == "warning" for i in warnings))  # off-host: never blocks saving
+        row = [tool for tool in external_tools(on) if "h5py" in tool[0]]
+        self.assertEqual([exists for _, _, exists in row], [False])
+        self.assertFalse(any("h5py" in tool[0] for tool in external_tools(self.config)))
+
+    def test_case_tip_summary_reads_the_pre_evidence(self) -> None:
+        from blade_gui.project import case_tip_summary
+
+        case = self.out / "cases" / "case_000002"
+        self.assertEqual(case_tip_summary(case), "—")
+        evidence = {"layers": {"min": 10, "max": 10}, "h_tip_mm": {"mean": 0.7, "min": 0.669, "max": 0.7},
+                    "faces": {"tipband": 3752, "blade_tip": 3752, "casing": 11047},
+                    "binding": {"h_tip": "0.7 [mm]", "sigma_v": 0.8, "sigma_t": 0.8}}
+        (case / "cfx_state.json").write_text(json.dumps({"stages": {"pre": {"status": "complete"}}}))
+        self.assertIn("未修正", case_tip_summary(case))
+        (case / "cfx_state.json").write_text(json.dumps(
+            {"stages": {"pre": {"status": "complete", "tip_clearance": evidence}}}))
+        summary = case_tip_summary(case)
+        self.assertIn("10 层", summary)
+        self.assertIn("Shroud_TipBand 3752 面 = 叶顶 3752 面", summary)
+
     def test_save_config_round_trips_and_backs_up(self) -> None:
         changed = json.loads(json.dumps(self.config))
         changed["runtime"]["iterations"] = 5
@@ -769,6 +809,52 @@ class TestGuiWidgets(ProjectFixture):
         self.assertEqual(run_page.env_body.count(), env_items)
         self.assertEqual(run_page.plan_center.count(), 3)
         self.assertIs(run_page.ctx.project, self.ctx.project)
+
+    def test_tip_clearance_card_is_quiet_until_ticked_and_saves_the_layer_mode(self) -> None:
+        template = self.root / "BaseMeshing.tst"
+        template.write_text("MESH DATA:\n  Number Of Shroud Tip Elements = 10\n"
+                            "  Shroud Tip Distribution Option = Element Count and Size\nEND\n", encoding="utf-8")
+        config = read_config_file(self.config_path)
+        config["paths"]["turbogrid_template"] = str(template)
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
+        self.ctx.reload()
+        page = self.window.pages[2]
+        page.reload_from_context()
+        self.window._select_page(2)
+        self._settle()
+        slip = page._bindings["tip_clearance.slip_correction"][1]
+        layers = page._bindings["tip_clearance.shroud_tip_layers"][1]
+        self.assertFalse(slip.isChecked())
+        self.assertEqual(layers.mode.itemText(0), "使用模板值（10 层）")
+        self.assertIsNone(layers.value())
+        self.assertTrue(page._rows["tip_clearance.shroud_tip_layers"].isVisible())
+        for key in ("tip_clearance.sigma_v", "paths.shroud_profile_csv", "paths.tip_split_python"):
+            self.assertFalse(page._rows[key].isVisible(), key)
+        self.assertFalse(page.dirty_badge.isVisible())
+
+        slip.setChecked(True)
+        self._settle()
+        self.assertTrue(page._rows["tip_clearance.sigma_v"].isVisible())
+        self.assertTrue(page._rows["paths.shroud_profile_csv"].isVisible())
+        page._bindings["tip_clearance.shroud_wall_temperature"][1].setCurrentText("tip_polynomial")
+        self._settle()
+        self.assertFalse(page._rows["paths.shroud_profile_csv"].isVisible())  # no CSV for the polynomial
+        layers.mode.setCurrentIndex(layers.MANUAL)
+        layers.spin.setValue(12)
+        page._bindings["paths.tip_split_python"][1].set_text("C:/ANSYS/python.exe")
+        self.assertTrue(page.dirty_badge.isVisible())
+        page.save()
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["tip_clearance"], {"slip_correction": True, "shroud_tip_layers": 12, "sigma_v": 0.8,
+                                                  "sigma_t": 0.8, "shroud_wall_temperature": "tip_polynomial"})
+        self.assertNotIn("tip_split_python", saved["paths"])  # machine path: local INI, not the shared JSON
+        self.assertEqual(read_config_file(self.config_path)["paths"]["tip_split_python"], "C:/ANSYS/python.exe")
+        layers = page._bindings["tip_clearance.shroud_tip_layers"][1]
+        self.assertEqual(layers.value(), 12)
+        layers.mode.setCurrentIndex(layers.TEMPLATE)
+        self.assertEqual(layers.spin.value(), 10)
+        page.save()
+        self.assertIsNone(json.loads(self.config_path.read_text(encoding="utf-8"))["tip_clearance"]["shroud_tip_layers"])
 
     def test_config_page_explains_every_advanced_field(self) -> None:
         from blade_gui.field_help import HELP
