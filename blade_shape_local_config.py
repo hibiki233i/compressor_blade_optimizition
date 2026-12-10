@@ -30,6 +30,9 @@ ANSYS_ROOT_ENV = re.compile(r'AWP_ROOT(\d{3})', re.IGNORECASE)
 ANSYS_TOOLS = {'cfx_bin_dir': ('CFX', 'bin'), 'turbogrid_exe': ('TurboGrid', 'bin', 'cfxtg.exe')}
 #: config metadata: which path keys are owned by the INI (dropped from saved JSON)
 META_KEY = '_local_paths'
+#: Optional machine paths (tip slip correction) owned by the INI even when an
+#: older config JSON does not list them, so a GUI edit never lands in the JSON.
+OPTIONAL_KEYS = ('shroud_profile_csv', 'tip_split_python')
 
 
 def local_ini_path(config_path: str | Path) -> Path:
@@ -94,6 +97,7 @@ def apply_local_paths(config: dict[str, Any], config_path: str | Path) -> dict[s
     values = read_local_paths(ini)
     owned = [key for key, value in paths.items() if value in ('', None)]
     owned += [key for key in values if key not in paths]
+    absent = [key for key in OPTIONAL_KEYS if key not in paths and key not in values]
     derive = [key for key in ANSYS_TOOLS if key in owned and key not in values]
     version, root, problem = ansys_root(read_ansys_version(ini)) if derive else ('', '', '')
     sources = {}
@@ -112,6 +116,8 @@ def apply_local_paths(config: dict[str, Any], config_path: str | Path) -> dict[s
         'ignored': [key for key in values if key not in owned],
         'ansys_problem': problem,
         'misnamed': str(misnamed) if not ini.is_file() and misnamed.is_file() else '',
+        # optional machine keys neither file names; a value set later goes to the INI
+        'absent_optional': absent,
     }
     return config
 
@@ -140,6 +146,12 @@ def split_local_paths(config: dict[str, Any], ini: str | Path | None = None
         edited = key not in loaded or value != loaded[key]
         if edited if same else (value and (edited or sources.get(key) == 'ini')):
             local[key] = value
+    for key in meta.get('absent_optional', []):
+        # A config written before these keys existed stays as it was; a value goes to the INI.
+        if key in paths and key not in meta.get('keys', []):
+            value = str(payload['paths'].pop(key) or '')
+            if value:
+                local[key] = value
     return payload, local
 
 

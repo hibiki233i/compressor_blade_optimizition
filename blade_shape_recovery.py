@@ -14,6 +14,7 @@ import blade_shape_interrupt as interruption
 import blade_shape_pending as pending
 import blade_shape_review as review
 import blade_shape_signature as signatures
+import blade_shape_tip_clearance as tip_clearance
 from blade_shape_convergence import ConvergencePolicy, ReviewPolicy, assess_out, review_evidence
 from blade_shape_runtime import atomic_json, case_reservations, digest, file_identity, output_lock
 
@@ -120,14 +121,8 @@ def retry_interrupted(config: dict, run_id: str, reason: str) -> dict:
                     b.geometry_receipt_signature(config, x, candidate_path),
                     b.geometry_receipt_signature(config, x, candidate_path, legacy=True)}:
                 raise ValueError('Geometry completion inputs changed; inspect before registering a Post interruption.')
-            from blade_shape_cfx_runner import recover_cfx_result
-            runtime, paths = config['runtime'], config['paths']
-            checked = recover_cfx_result(case, run_id, p_out_pa=float(runtime['p_out_pa']),
-                                        cfx_bin_dir=paths['cfx_bin_dir'], template_cfx=paths['template_cfx'],
-                                        template_cse=paths['template_cse'], cores=int(runtime['cfx_cores']),
-                                        n_blades=int(runtime['n_blades']),
-                                        convergence=ConvergencePolicy.from_config(config),
-                                        review=ReviewPolicy.from_config(config))
+            from blade_shape_cfx_runner import pipeline_options, recover_cfx_result
+            checked = recover_cfx_result(case, run_id, **pipeline_options(config))
             if checked is not None:
                 raise ValueError(f'Cannot verify Solve for a Post interruption: {checked.message}')
         for path in case.glob('*.out'):
@@ -188,6 +183,9 @@ def validate_completed(config: dict, run_id: str) -> tuple[Path, dict, dict]:
                 'template_cse': file_identity(config['paths']['template_cse']),
                 'p_out_pa': float(config['runtime']['p_out_pa']), 'n_blades': int(config['runtime']['n_blades']),
                 'convergence': cp.to_dict(), 'solver': signatures.solver_identity(config['paths']['cfx_bin_dir'])}
+    correction = tip_clearance.correction_for(config)
+    # Absent on both sides for uncorrected cases; a correction on one side only is a change.
+    expected['tip_clearance'] = correction.receipt_inputs() if correction else None
     if any(inputs.get(key) != value for key, value in expected.items()):
         raise ValueError('The recorded solver inputs differ from current inputs.')
     for field, identity_field in [('out_file', 'out_identity'), ('result_file', 'result_identity')]:
@@ -279,15 +277,10 @@ def apply_plan(config: dict, plan: dict, reason: str) -> dict:
                 or any(current_solve.get(key) != solve.get(key) for key in
                        ('out_file', 'out_identity', 'result_file', 'result_identity', 'exit_code'))):
             raise ValueError('The prepared reassessment receipt changed; inspect before retrying.')
-        runtime, paths = config['runtime'], config['paths']
         # A verified review receipt can only invoke Post; never a new solver.
-        from blade_shape_cfx_runner import run_cfx_pipeline
+        from blade_shape_cfx_runner import pipeline_options, run_cfx_pipeline
         with interruption.operation(case, 'reassess'):
-            result = run_cfx_pipeline(case, plan['run_id'], p_out_pa=float(runtime['p_out_pa']),
-                                     cfx_bin_dir=paths['cfx_bin_dir'], template_cfx=paths['template_cfx'],
-                                     template_cse=paths['template_cse'], cores=int(runtime['cfx_cores']),
-                                     n_blades=int(runtime['n_blades']), convergence=ConvergencePolicy.from_config(config),
-                                     review=ReviewPolicy.from_config(config))
+            result = run_cfx_pipeline(case, plan['run_id'], **pipeline_options(config))
         if not result.review or not all(np.isfinite(result.metrics.get(k, np.nan)) for k in b.RESULT_COLUMNS):
             raise ValueError(f'Reassessment Post did not complete: {result.message}; the plan can be retried.')
         if (signatures.physical_signature(config) != plan['physical_signature']

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme
-from ..project import CaseRecord, fmt, fmt_time, human_size, read_text, tail_text
+from ..project import CaseRecord, case_tip_summary, fmt, fmt_time, human_size, read_text, tail_text
 from ..widgets import Badge, Card, EmptyState, MessageBar, tool_button
 from .base import Page
 
@@ -170,7 +170,7 @@ class CasesPage(Page):
         self._overview_labels: dict[str, QLabel] = {}
         keys = [
             "run_id", "状态", "失败阶段", "样例来源", "Efficiency", "MassFlow",
-            "Power", "PressureRatio", "总压比", "文件数量", "更新时间", "目录",
+            "Power", "PressureRatio", "总压比", "叶顶间隙", "文件数量", "更新时间", "目录",
         ]
         for index, key in enumerate(keys):
             name = QLabel(key)
@@ -405,6 +405,7 @@ class CasesPage(Page):
             "Power": fmt(record.power, 6),
             "PressureRatio": "—",
             "总压比": "—",
+            "叶顶间隙": case_tip_summary(record.path),
             "文件数量": str(record.files),
             "更新时间": fmt_time(record.modified),
             "目录": str(record.path),

@@ -320,6 +320,52 @@ HELP: dict[str, Help] = {
         "一次 CFD 算作“成功”的门槛：超体积增量 > 此值 × 增加前的超体积。\n"
         "如何确定：门槛过低，CFD 噪声也会被算作成功；可参照“目标各移动一个 Pareto 容差”所带来的超体积相对变化来设定。",
         (LOCAL,)),
+    # ------------------------------------------------------------ tip clearance
+    "tip_clearance.slip_correction": Help(
+        "勾选即用；关闭 = 模板原样",
+        "开启后，每个算例在 CFX-Pre 之后多做一步：把 TurboGrid 网格的 SHROUD Passage 按叶顶六面体柱精确拆成"
+        " Shroud_TipBand（正对叶顶的机匣带，面数与 BLD SHROUD TIP 一一对应）和其余机匣 SHROUD_Passage，"
+        "再把定义文件改绑到拆分后的网格：\n"
+        "· bladetip（叶顶）与 shroudtip（Shroud_TipBand）施加 Beskok–Karniadakis 速度滑移、热蠕变"
+        "（Specified Shear）和温度跳跃（换热系数 hJump，外侧温度 TwallJump / TwallJumpShroud），光滑壁；\n"
+        "· R1 Shroud 只留叶顶带以外的机匣，保持无滑移反转壁（Counter Rotating Wall），换热与粗糙度沿用模板；\n"
+        "· hTip 取该算例网格实测的平均叶顶间隙（不再写死），omega 取域的转速，σv/σT 取下方设置。\n"
+        "写出的 .def 会用 cfx5cmds 回读核对；任一步失败该点记为 Pre 失败。关闭时完全按模板计算，签名不变。",
+        (CFX, PHYSICAL)),
+    "tip_clearance.shroud_tip_layers": Help(
+        "空 = 模板值",
+        "TurboGrid 叶顶间隙内的网格层数（.tst 中 MESH DATA > Number Of Shroud Tip Elements）。"
+        "选“使用模板值”时不改模板；手动设置时，每个算例写一份带新层数的 .tst 副本交给 TurboGrid，"
+        "模板和几何脚本本身不变。\n"
+        "只在 Shroud Tip Distribution Option 为 End Ratio / Element Count and Size / Uniform 时有效"
+        "（三者都按层数分布），且须大于 Number Of Constant Shroud Tip Elements。"
+        "改变网格，所以进入几何与物理签名；开启滑移修正时，分离步骤按实际层数步进并记录。",
+        (PHYSICAL,)),
+    "tip_clearance.sigma_v": Help(
+        "推荐 0.8；范围 (0, 1]",
+        "切向动量调节系数，进入滑移系数 CSlip = (2 − σv)/σv。1 为完全漫反射，越小滑移越强。"
+        "写入 CCL 表达式 sigmaV。",
+        (CFX, PHYSICAL)),
+    "tip_clearance.sigma_t": Help(
+        "推荐 0.8；范围 (0, 1]",
+        "热调节系数，进入温度跳跃长度 ATJump 中的 (2 − σT)/σT。写入 CCL 表达式 sigmaT。",
+        (CFX, PHYSICAL)),
+    "tip_clearance.shroud_wall_temperature": Help(
+        "profile（推荐）",
+        "Shroud_TipBand 温度跳跃的外侧壁温 TwallRawShroud 从哪里来：\n"
+        "· profile：机匣壁温 Profile CSV（下方路径；留空则沿用 CFX 模板里 FUNCTION 引用的文件），"
+        "文件须存在，否则该点在 Pre 阶段停下而不是悄悄换成别的温度；\n"
+        "· tip_polynomial：改用叶顶壁温多项式 TwallRaw（c0…c5），不需要 CSV，作为没有机匣温度数据时的明确回退。",
+        (CFX, PHYSICAL)),
+    "paths.shroud_profile_csv": Help(
+        "留空 = 模板里的文件",
+        "CFX profile 格式（[Name]、[Spatial Fields] x, y, z、[Data] 中含 Temperature，坐标单位 m）。"
+        "填写后改写 CCL 中该 FUNCTION 的 File Name（函数名随文件的 [Name]），其内容哈希进入物理签名；"
+        "保存在本机 blade_shape_local.ini。"),
+    "paths.tip_split_python": Help(
+        "留空 = 自动探测",
+        "运行 Shroud_TipBand 分离的 Python，需要 numpy 和 h5py。留空时先看当前 Python 是否有 h5py，"
+        "再找 CFX bin 所属 ANSYS 安装自带的 CPython（commonfiles/CPython/…/python.exe）。保存在本机 INI，不进签名。"),
 }
 
 

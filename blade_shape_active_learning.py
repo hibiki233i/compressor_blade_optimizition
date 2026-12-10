@@ -15,9 +15,10 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
 
-from blade_shape_cfx_runner import run_cfx_pipeline
+from blade_shape_cfx_runner import pipeline_options, run_cfx_pipeline
 from blade_shape_convergence import ConvergencePolicy, ReviewPolicy
-from blade_shape_local_config import apply_local_paths
+from blade_shape_local_config import OPTIONAL_KEYS, apply_local_paths
+import blade_shape_tip_clearance as tip_clearance
 import blade_shape_refinement as refinement
 import blade_shape_signature as signatures
 from blade_shape_acquisition import expected_hvi
@@ -98,12 +99,14 @@ def load_config(path: str | Path) -> dict[str, Any]:
     payload["_config_path"] = str(config_path.resolve())
     apply_local_paths(payload, config_path)
     local = payload.get("_local_paths", {})
-    empty = [key for key in local.get("keys", []) if not payload["paths"].get(key)]
+    # The tip-correction paths are optional (checked when the correction is on).
+    empty = [key for key in local.get("keys", []) if not payload["paths"].get(key) and key not in OPTIONAL_KEYS]
     if empty:
         where = local["ini"] if local.get("found") else f"{local['ini']} (not found; copy blade_shape_local.ini.example)"
         print(f"Warning: empty paths {', '.join(empty)}; set them in {where}", file=sys.stderr)
     ConvergencePolicy.from_config(payload)
     ReviewPolicy.from_config(payload)
+    tip_clearance.TipClearanceSettings.from_config(payload)
     doe_settings(payload)
     geometry_indices(payload)
     surrogate_choice(payload)
@@ -1110,6 +1113,10 @@ class GeometryScriptOutdated(RuntimeError):
     """The configured geometry script copy predates a parameter the CLI passes."""
 
 
+class TipClearanceUnavailable(RuntimeError):
+    """The tip slip correction is on but this machine cannot build its definitions."""
+
+
 def script_parameters(text: str) -> set[str]:
     """Lower-case names declared in a PowerShell script's top-level ``param(...)`` block."""
     code = re.sub(r"<#.*?#>", "", text, flags=re.S)
@@ -1131,8 +1138,14 @@ def check_geometry_script(config: dict[str, Any]) -> None:
     """Refuse a geometry script copy that cannot take -BladeCount before any case starts.
 
     A missing or unreadable script is left to run_geometry, which records it as
-    an environment failure as before.
+    an environment failure as before. With the tip slip correction on, a
+    machine without a Python that can split the mesh (or without the configured
+    casing profile) is refused here too, instead of failing every case after
+    its geometry has been built.
     """
+    problems = tip_clearance.check_prerequisites(config)
+    if problems:
+        raise TipClearanceUnavailable('Tip clearance slip correction cannot run: ' + '; '.join(problems))
     path = Path(str(config["paths"].get("geometry_script_path") or ""))
     if not path.is_file():
         return
@@ -1170,7 +1183,11 @@ def run_geometry(config: dict[str, Any], candidate_path: Path, dry_run: bool = F
         "-BaseCft",
         str(paths["base_cft"]),
         "-TurboGridTemplate",
-        str(paths["turbogrid_template"]),
+        # A manual tip layer count goes into a case-local copy of the state, so
+        # the signed template and geometry script stay as they are.
+        str(tip_clearance.effective_turbogrid_template(
+            paths["turbogrid_template"], tip_clearance.TipClearanceSettings.from_config(config).shroud_tip_layers,
+            candidate_path.parent)),
     ]
     # The mesh periodicity must match the count CFX uses to scale MassFlow/Power;
     # check_geometry_script has refused script copies without this parameter.
@@ -1395,23 +1412,11 @@ def _evaluate_true_cfd(
             return CaseResult(row,False)
         atomic_json(receipt_path,{'signature':signature,'status':'complete','mesh':mesh})
 
-    runtime = config["runtime"]
-    paths = config["paths"]
     try:
         if recover_only:
             from blade_shape_cfx_runner import recover_cfx_result
         cfx = (recover_cfx_result if recover_only else run_cfx_pipeline)(
-            candidate_path.parent,
-            run_id,
-            p_out_pa=float(runtime["p_out_pa"]),
-            cfx_bin_dir=paths["cfx_bin_dir"],
-            template_cfx=paths["template_cfx"],
-            template_cse=paths["template_cse"],
-            cores=int(runtime["cfx_cores"]),
-            n_blades=int(runtime["n_blades"]),
-            convergence=ConvergencePolicy.from_config(config),
-            review=ReviewPolicy.from_config(config),
-        )
+            candidate_path.parent, run_id, **pipeline_options(config))
     except OSError as exc:
         if recover_only:
             raise ValueError(f'Cannot verify completed CFX evidence: {exc}') from exc
